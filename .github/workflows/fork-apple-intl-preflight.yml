@@ -1,0 +1,100 @@
+name: Fork Hermes signed-zero preflight
+
+on:
+  workflow_dispatch:
+    inputs:
+      contribution:
+        description: Exact contribution commit SHA
+        required: true
+        type: string
+      baseline:
+        description: Exact upstream baseline commit SHA
+        required: true
+        type: string
+
+env:
+  CONTRIBUTION_SHA: ${{ inputs.contribution }}
+  BASELINE_SHA: ${{ inputs.baseline }}
+
+permissions:
+  contents: read
+
+jobs:
+  test-linux-test262:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+        cmake_flags: [""]
+        lit_flags: [""]
+        test_runner_flags: [""]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v4.1.0
+      with:
+        path: hermes
+        ref: ${{ inputs.contribution }}
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify contribution and baseline
+      shell: bash
+      run: |
+        test "$(git -C hermes rev-parse HEAD)" = "$CONTRIBUTION_SHA"
+        test "$(git -C hermes rev-parse HEAD^)" = "$BASELINE_SHA"
+        git -C hermes log -2 --format='%H %s'
+    - name: Setup dependencies
+      run: |-
+        sudo apt update
+        sudo apt install -y git openssh-client cmake build-essential \
+            libreadline-dev libicu-dev zip python3 ninja-build
+        # Check out test262 at a pinned revision to reduce flakiness
+        git clone https://github.com/tc39/test262
+        cd test262
+        git checkout c9aa6126e8f6fe2c6f668c65bfba771ffc8a6096
+    - name: Run test262
+      env:
+        LIT_HERMES_EXTRA_FLAGS: ${{ matrix.lit_flags }}
+      run: |-
+        cmake -S hermes -GNinja -B build -DCMAKE_BUILD_TYPE=Debug ${{ matrix.cmake_flags }}
+        cmake --build build --target check-hermes all
+
+        # Intl is unavailable on Linux: the ICU-backed implementation was
+        # removed with the ICU dependency, so intl402 is not run here.
+        python3 hermes/utils/test_runner.py test262/test -b build/bin ${{ matrix.test_runner_flags }}
+
+  test-linux-armv7:
+    runs-on: ubuntu-24.04-arm
+    steps:
+    - uses: docker/setup-qemu-action@v3
+      with:
+        platforms: arm
+    - uses: actions/checkout@v4.1.0
+      with:
+        path: hermes
+        ref: ${{ inputs.contribution }}
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify contribution and baseline
+      shell: bash
+      run: |
+        test "$(git -C hermes rev-parse HEAD)" = "$CONTRIBUTION_SHA"
+        test "$(git -C hermes rev-parse HEAD^)" = "$BASELINE_SHA"
+        git -C hermes log -2 --format='%H %s'
+    - name: Build and test in the ARMv7 container
+      shell: bash
+      run: |
+        docker run --rm --platform linux/arm/v7 \
+          -v "$PWD/hermes:/workspace/hermes:ro" arm32v7/ubuntu:noble bash -euxc '
+            dpkg --print-architecture
+            apt-get update
+            apt-get install -y git openssh-client cmake clang-16 build-essential \
+              libreadline-dev libicu-dev zip python3 ninja-build
+            cp -a /workspace/hermes /tmp/hermes
+            git clone https://github.com/tc39/test262 /tmp/test262
+            git -C /tmp/test262 checkout c9aa6126e8f6fe2c6f668c65bfba771ffc8a6096
+            CC=clang-16 CXX=clang++-16 cmake -S /tmp/hermes -B /tmp/build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Debug -DCMAKE_SYSTEM_PROCESSOR=arm \
+              -DCMAKE_SYSTEM_NAME=Linux
+            cmake --build /tmp/build --parallel 4 --target check-hermes all
+            python3 /tmp/hermes/utils/test_runner.py /tmp/test262/test -b /tmp/build/bin
+          '
